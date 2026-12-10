@@ -1,0 +1,74 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: static binary (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # musl + static OpenSSL: one binary that runs on any Linux distribution.
+    container: alpine:3.22
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: apk add --no-cache build-base openssl-dev openssl-libs-static file
+      - name: Build
+        run: make LDFLAGS=-static
+      - name: Self-test (simulated drive, no hardware)
+        run: make check
+      - name: Package
+        run: |
+          strip ironkey1001
+          file ironkey1001
+          mkdir dist
+          cp ironkey1001 dist/ironkey1001-linux-${{ matrix.arch }}
+          (cd dist && sha256sum ironkey1001-linux-${{ matrix.arch }} > ironkey1001-linux-${{ matrix.arch }}.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ironkey1001-linux-${{ matrix.arch }}
+          path: dist/*
+
+  nix:
+    name: nix flake check (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - run: nix flake check --print-build-logs
+
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [static, nix]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,4 @@
+*.o
+/ironkey1001
+/result
+/dist
