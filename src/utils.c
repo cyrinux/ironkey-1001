@@ -3,6 +3,7 @@
  */
 
 #include <ctype.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,7 +62,7 @@ int	read_sysfs_str(const char *path, char *out, size_t sz)
 	f = fopen(path, "r");
 	if (!f)
 		return (-1);
-	if (!fgets(out, sz, f))
+	if (sz == 0 || !fgets(out, (int)sz, f))
 	{
 		fclose(f);
 		return (-1);
@@ -71,19 +72,61 @@ int	read_sysfs_str(const char *path, char *out, size_t sz)
 	return (0);
 }
 
+/*
+** Prompt on stderr with ECHO off; read a line (trailing newline stripped)
+** into buf. The terminal is
+** restored on every path, including EOF and SIGINT/SIGTERM (so a Ctrl-C at
+** the password prompt does not leave the shell with echo disabled). The
+** buffer must be zeroed by the caller.
+*/
+static void	prompt_signal(int sig)
+{
+	(void)sig;
+	_exit(130);
+}
+
 void	prompt_password(char *buf, size_t sz)
 {
 	struct termios	old;
 	struct termios	new;
+	struct sigaction	sa;
+	struct sigaction	old_int;
+	struct sigaction	old_term;
+	size_t	n;
+	int		changed;
+	int		got;
 
+	if (sz == 0)
+		return ;
+	memset(buf, 0, sz);
+	buf[0] = 0;
 	fprintf(stderr, "IronKey password: ");
-	tcgetattr(STDIN_FILENO, &old);
-	new = old;
-	new.c_lflag &= ~(tcflag_t)ECHO;
-	tcsetattr(STDIN_FILENO, TCSANOW, &new);
-	if (!fgets(buf, sz, stdin))
-		buf[0] = 0;
-	tcsetattr(STDIN_FILENO, TCSANOW, &old);
+	fflush(stderr);
+	changed = 0;
+	got = 0;
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = prompt_signal;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGINT, &sa, &old_int);
+	sigaction(SIGTERM, &sa, &old_term);
+	if (tcgetattr(STDIN_FILENO, &old) == 0)
+	{
+		new = old;
+		new.c_lflag &= ~(tcflag_t)ECHO;
+		if (tcsetattr(STDIN_FILENO, TCSANOW, &new) == 0)
+			changed = 1;
+	}
+	if (fgets(buf, (int)sz, stdin))
+		got = 1;
+	if (changed)
+		tcsetattr(STDIN_FILENO, TCSANOW, &old);
+	sigaction(SIGINT, &old_int, NULL);
+	sigaction(SIGTERM, &old_term, NULL);
 	fprintf(stderr, "\n");
-	buf[strcspn(buf, "\n")] = 0;
+	fflush(stderr);
+	if (!got)
+		buf[0] = 0;
+	n = strlen(buf);
+	if (n && buf[n - 1] == '\n')
+		buf[--n] = 0;
 }

@@ -96,6 +96,7 @@ int	ik_run_status(t_ik *k)
 		return (2);
 	printf("Unlock key            : RSA-%zu, e %zu byte(s)\n",
 		pub.n_len * 8, pub.e_len);
+	OPENSSL_cleanse(&pub, sizeof(pub));
 	printf("\nStatus OK: every pre-password step of the protocol worked.\n");
 	return (st.unlocked ? 0 : 1);
 }
@@ -107,7 +108,12 @@ static int	report_failure(t_ik *k)
 	fprintf(stderr, "Unlock rejected (sense %x/%02x/%02x).\n",
 		k->sense_key, k->asc, k->ascq);
 	if (ik_attempts(k, &left) == 0 && left != 0xFF)
+	{
 		fprintf(stderr, "Attempts remaining: %d\n", left);
+		if (left <= 1)
+			fprintf(stderr, "Do NOT retry automatically: the drive "
+				"erases itself on the next wrong attempt.\n");
+	}
 	fprintf(stderr, "Unplug and replug the IronKey before trying again.\n");
 	return (1);
 }
@@ -119,13 +125,21 @@ static int	send_password(t_ik *k, const char *pw, uint16_t flags)
 	uint8_t		ct[256];
 	int			r;
 
+	memset(ct, 0, sizeof(ct));
 	if (step("unlock key read (20 E0 0B 06 01)",
 			ik_read_unlock_pub(k, &pub)) != 0
 		|| step("nonce (20 E0 0D 08 01)", ik_nonce(k, nonce)) != 0
 		|| step("password encryption", ik_password_ct(&pub, pw, nonce,
 				ct)) != 0)
+	{
+		OPENSSL_cleanse(&pub, sizeof(pub));
+		OPENSSL_cleanse(nonce, sizeof(nonce));
+		OPENSSL_cleanse(ct, sizeof(ct));
 		return (-1);
+	}
 	r = ik_unlock_send(k, ct, sizeof(ct), flags);
+	OPENSSL_cleanse(&pub, sizeof(pub));
+	OPENSSL_cleanse(nonce, sizeof(nonce));
 	OPENSSL_cleanse(ct, sizeof(ct));
 	return (r);
 }

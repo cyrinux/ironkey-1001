@@ -1,7 +1,7 @@
 NAME     = ironkey1001
 CC      ?= cc
 CFLAGS  ?= -O2
-CFLAGS  += -Wall -Wextra -Wno-deprecated-declarations -Isrc
+CFLAGS  += -Wall -Wextra -Isrc
 LDLIBS  += -lssl -lcrypto
 PREFIX  ?= /usr/local
 

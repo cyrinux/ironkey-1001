@@ -9,13 +9,14 @@
 
 #include <openssl/bio.h>
 #include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/param_build.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
-#include <openssl/sha.h>
 
 #include "ik1001.h"
 
@@ -52,11 +53,29 @@ static const char	g_ca2[] =
 "0XpVIexq/jyfkyDtJzDj778CAwEAAQ==\n"
 "-----END PUBLIC KEY-----\n";
 
-static const char	*g_ca_override = NULL;
+static EVP_PKEY		*g_ca1_key;
+static EVP_PKEY		*g_ca2_key;
+static EVP_PKEY		*g_ca_override;
+
+/* The CA keys never change: parse them once and keep the EVP_PKEYs. */
+static EVP_PKEY	*load_pub(const char *pem)
+{
+	BIO			*bio;
+	EVP_PKEY	*pk;
+
+	if (!pem)
+		return (NULL);
+	bio = BIO_new_mem_buf(pem, -1);
+	pk = bio ? PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL) : NULL;
+	BIO_free(bio);
+	ERR_clear_error();
+	return (pk);
+}
 
 void	ik_set_ca_override(const char *pem)
 {
-	g_ca_override = pem;
+	EVP_PKEY_free(g_ca_override);
+	g_ca_override = load_pub(pem);
 }
 
 /* ── TLV: type, len (0xFF -> 16-bit BE len follows), value ──────── */
@@ -80,7 +99,7 @@ int	ik_tlv_find(const uint8_t *buf, size_t len, uint8_t type,
 			l = (size_t)buf[p + 2] << 8 | buf[p + 3];
 			h = 4;
 		}
-		if (p + h + l > len)
+		if (l > len - p - h)
 			return (-1);
 		if (buf[p] == type)
 		{
@@ -97,9 +116,24 @@ int	ik_tlv_find(const uint8_t *buf, size_t len, uint8_t type,
 int	ik_pub_from_tlv(t_ik_pub *pub, const uint8_t *tlv, size_t len)
 {
 	if (ik_tlv_find(tlv, len, 2, &pub->e, &pub->e_len) != 0
-		|| ik_tlv_find(tlv, len, 1, &pub->n, &pub->n_len) != 0
-		|| pub->n_len == 0 || pub->e_len == 0)
+		|| ik_tlv_find(tlv, len, 1, &pub->n, &pub->n_len) != 0)
 		return (-1);
+	/* The unlock key is always RSA-2048: n is 256 bytes and e is a
+	** small positive integer. A device (or a MITM on the cable) that
+	** returns anything else must not be silently encrypted to. */
+	if (pub->n_len != 256 || pub->e_len < 1 || pub->e_len > 8
+		|| (pub->n[0] & 0x80) == 0)
+		return (-1);
+	{
+		size_t	i;
+		int		nz;
+
+		nz = 0;
+		for (i = pub->e_len; i > 0; i--)
+			nz |= pub->e[i - 1];
+		if (nz == 0)
+			return (-1);
+	}
 	return (0);
 }
 
@@ -109,10 +143,12 @@ int	ik_read_unlock_pub(t_ik *k, t_ik_pub *pub)
 	const uint8_t	cdb[] = {IK_OP, IK_CLS_BASE, 0x0B, 0x06, 0x01};
 	uint8_t			r[4];
 
+	size_t			got;
+
 	memset(pub, 0, sizeof(*pub));
 	memset(r, 0, sizeof(r));
-	if (ik_cmd(k, cdb, sizeof(cdb), IK_DIR_FROM, r, 4, NULL) != 0
-		|| r[2] != 0)
+	if (ik_cmd(k, cdb, sizeof(cdb), IK_DIR_FROM, r, 4, &got) != 0
+		|| got < 3 || r[2] != 0)
 		return (-1);
 	if (ik_chunked_read(k, pub->raw, 270, &pub->raw_len) != 0
 		|| pub->raw_len == 0)
@@ -120,22 +156,31 @@ int	ik_read_unlock_pub(t_ik *k, t_ik_pub *pub)
 	return (ik_pub_from_tlv(pub, pub->raw, pub->raw_len));
 }
 
-static int	ca_decrypt(const char *pem, const uint8_t in[512], uint8_t *out)
+/*
+** Verify a CA-signed blob: EVP_PKEY_verify_recover with PKCS#1 v1.5
+** padding performs the public-key operation (x^e mod n) and checks the
+** type-1 block (00 01 FF..FF 00 || M) -- exactly what
+** RSA_public_decrypt(..., RSA_PKCS1_PADDING) did in the vendor binary.
+*/
+static int	ca_decrypt(EVP_PKEY *pk, const uint8_t in[512], uint8_t *out)
 {
-	BIO			*bio;
-	EVP_PKEY	*pk;
-	RSA			*rsa;
-	int			n;
+	EVP_PKEY_CTX	*ctx;
+	size_t			outl;
+	int				n;
 
-	bio = BIO_new_mem_buf(pem, -1);
-	pk = bio ? PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL) : NULL;
-	BIO_free(bio);
-	rsa = pk ? EVP_PKEY_get1_RSA(pk) : NULL;
-	EVP_PKEY_free(pk);
-	if (!rsa)
+	if (!pk)
 		return (-1);
-	n = RSA_public_decrypt(RSA_size(rsa), in, out, rsa, RSA_PKCS1_PADDING);
-	RSA_free(rsa);
+	outl = 512;
+	ctx = EVP_PKEY_CTX_new(pk, NULL);
+	if (!ctx)
+		return (-1);
+	n = -1;
+	if (EVP_PKEY_verify_recover_init(ctx) == 1
+		&& EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING) == 1
+		&& EVP_PKEY_verify_recover(ctx, out, &outl, in, 512) == 1
+		&& outl <= 512)
+		n = (int)outl;
+	EVP_PKEY_CTX_free(ctx);
 	ERR_clear_error();
 	return (n);
 }
@@ -143,15 +188,24 @@ static int	ca_decrypt(const char *pem, const uint8_t in[512], uint8_t *out)
 /* fcn.0805617b: verify blob under CA1, else CA2 */
 static int	blob_open(const uint8_t blob[512], uint8_t out[512], int *n)
 {
+	EVP_PKEY	*pk;
+
 	memset(out, 0, 512);
 	if (g_ca_override)
-		*n = ca_decrypt(g_ca_override, blob, out);
+		pk = g_ca_override;
 	else
 	{
-		*n = ca_decrypt(g_ca1, blob, out);
-		if (*n < 0)
-			*n = ca_decrypt(g_ca2, blob, out);
+		if (!g_ca1_key)
+			g_ca1_key = load_pub(g_ca1);
+		if (!g_ca2_key)
+			g_ca2_key = load_pub(g_ca2);
+		pk = g_ca1_key;
 	}
+	*n = ca_decrypt(pk, blob, out);
+	if (*n < 0 && !g_ca_override && g_ca2_key)
+		*n = ca_decrypt(g_ca2_key, blob, out);
+	if (*n >= 0 && *n > 512)
+		*n = -1;
 	return (*n < 0 ? -1 : 0);
 }
 
@@ -170,7 +224,7 @@ int	ik_read_blob_pub(t_ik *k, t_ik_pub *pub)
 	int				n;
 
 	memset(pub, 0, sizeof(*pub));
-	if (ik_cmd(k, cdb, sizeof(cdb), IK_DIR_FROM, r, 4, NULL) != 0
+	if (ik_cmd(k, cdb, sizeof(cdb), IK_DIR_FROM, r, 4, &got) != 0
 		|| ik_chunked_read(k, blob, 512, &got) != 0 || got != 512)
 		return (-1);
 	if (blob_open(blob, pub->raw, &n) != 0)
@@ -179,11 +233,13 @@ int	ik_read_blob_pub(t_ik *k, t_ik_pub *pub)
 		return (-1);
 	}
 	pub->raw_len = (size_t)n;
+	if (n < 6)
+		return (-1);
 	if ((pub->raw[0] | pub->raw[1] << 8) == 0)
 		return (ik_read_unlock_pub(k, pub));
-	tl = (size_t)(pub->raw[4] | pub->raw[5] << 8);
 	if (n < 14)
 		return (-1);
+	tl = (size_t)(pub->raw[4] | pub->raw[5] << 8);
 	if (tl > (size_t)n - 14)
 		tl = (size_t)n - 14;
 	return (ik_pub_from_tlv(pub, pub->raw + 14, tl));
@@ -193,38 +249,69 @@ int	ik_read_blob_pub(t_ik *k, t_ik_pub *pub)
 int	ik_rsa_encrypt(const t_ik_pub *pub, const uint8_t *in, size_t len,
 		uint8_t out[256])
 {
-	RSA		*rsa;
-	BIGNUM	*n;
-	BIGNUM	*e;
-	int		r;
+	EVP_PKEY		*pk;
+	EVP_PKEY_CTX	*fctx;
+	EVP_PKEY_CTX	*ectx;
+	OSSL_PARAM_BLD	*bld;
+	OSSL_PARAM		*params;
+	BIGNUM			*n;
+	BIGNUM			*e;
+	size_t			outl;
+	int				r;
 
-	rsa = RSA_new();
+	if (!pub || !pub->n || !pub->e || !in || len > 192)
+		return (-1);
+	if (pub->n_len != 256 || pub->e_len == 0 || pub->e_len > 8)
+		return (-1);
 	n = BN_bin2bn(pub->n, (int)pub->n_len, NULL);
 	e = BN_bin2bn(pub->e, (int)pub->e_len, NULL);
-	if (!rsa || !n || !e || !RSA_set0_key(rsa, n, e, NULL))
-	{
-		BN_free(n);
-		BN_free(e);
-		RSA_free(rsa);
-		return (-1);
-	}
+	bld = OSSL_PARAM_BLD_new();
 	r = -1;
-	if (RSA_size(rsa) == 256)
-		r = RSA_public_encrypt((int)len, in, out, rsa, RSA_PKCS1_PADDING);
-	RSA_free(rsa);
-	return (r == 256 ? 0 : -1);
+	params = NULL;
+	pk = NULL;
+	fctx = NULL;
+	ectx = NULL;
+	if (!n || !e || !bld)
+		goto out;
+	if (OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_N, n) != 1
+		|| OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_E, e) != 1
+		|| (params = OSSL_PARAM_BLD_to_param(bld)) == NULL
+		|| (fctx = EVP_PKEY_CTX_new_from_name(NULL, "RSA", NULL)) == NULL
+		|| EVP_PKEY_fromdata_init(fctx) != 1
+		|| EVP_PKEY_fromdata(fctx, &pk, EVP_PKEY_PUBLIC_KEY, params) != 1)
+		goto out;
+	ectx = EVP_PKEY_CTX_new(pk, NULL);
+	if (!ectx || EVP_PKEY_encrypt_init(ectx) != 1
+		|| EVP_PKEY_CTX_set_rsa_padding(ectx, RSA_PKCS1_PADDING) != 1)
+		goto out;
+	outl = 256;
+	if (EVP_PKEY_encrypt(ectx, out, &outl, in, len) == 1 && outl == 256)
+		r = 0;
+out:
+	EVP_PKEY_CTX_free(ectx);
+	EVP_PKEY_CTX_free(fctx);
+	EVP_PKEY_free(pk);
+	OSSL_PARAM_free(params);
+	OSSL_PARAM_BLD_free(bld);
+	BN_clear_free(n);
+	BN_clear_free(e);
+	ERR_clear_error();
+	return (r);
 }
 
 /* fcn.08059939 tail: AES-128 key = m[0..15], counter = m[16..21] || 0^10 */
-void	ik_install_key(t_ik *k, const uint8_t *material)
+int	ik_install_key(t_ik *k, const uint8_t *material)
 {
 	uint8_t	ctr[16];
 
-	ctr_set_key(&k->ctr, material, 16);
+	if (ctr_set_key(&k->ctr, material, 16) != 0)
+		return (-1);
 	memset(ctr, 0, sizeof(ctr));
 	memcpy(ctr, material + 16, 6);
 	ctr_set_counter(&k->ctr, ctr);
 	ctr_reset_position(&k->ctr);
+	OPENSSL_cleanse(ctr, sizeof(ctr));
+	return (0);
 }
 
 static int	refresh_cdb(t_ik *k, uint8_t mode, int dir, uint8_t *d,
@@ -247,20 +334,32 @@ static int	refresh_v1(t_ik *k, const t_ik_pub *pub, uint8_t mat[32])
 {
 	uint8_t		r[96];
 	uint8_t		ct[256];
-	SHA256_CTX	h;
+	EVP_MD_CTX	*md;
+	unsigned int	ml;
+	int				rc;
 
+	memset(r, 0, sizeof(r));
+	memset(ct, 0, sizeof(ct));
+	md = NULL;
+	rc = -1;
 	if (RAND_bytes(r, 32) != 1 || RAND_bytes(r + 64, 32) != 1
 		|| refresh_cdb(k, 0, IK_DIR_TO, r, 32) != 0
 		|| refresh_cdb(k, 1, IK_DIR_FROM, r + 32, 32) != 0
 		|| ik_rsa_encrypt(pub, r + 64, 32, ct) != 0
 		|| refresh_cdb(k, 2, IK_DIR_NONE, NULL, 0) != 0
 		|| ik_bulk_write(k, ct, 256) != 0)
-		return (-1);
-	SHA256_Init(&h);
-	SHA256_Update(&h, r, 96);
-	SHA256_Final(mat, &h);
+		goto out;
+	md = EVP_MD_CTX_new();
+	if (!md || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1
+		|| EVP_DigestUpdate(md, r, 96) != 1
+		|| EVP_DigestFinal_ex(md, mat, &ml) != 1 || ml != 32)
+		goto out;
+	rc = 0;
+out:
+	EVP_MD_CTX_free(md);
 	OPENSSL_cleanse(r, sizeof(r));
-	return (0);
+	OPENSSL_cleanse(ct, sizeof(ct));
+	return (rc);
 }
 
 /* fcn.080592f6, fw > 0x113: 64 random bytes sent RSA'd, use first 32 */
@@ -268,14 +367,20 @@ static int	refresh_v2(t_ik *k, const t_ik_pub *pub, uint8_t mat[32])
 {
 	uint8_t	r[64];
 	uint8_t	ct[256];
+	int		rc;
 
-	if (RAND_bytes(r, 64) != 1 || ik_rsa_encrypt(pub, r, 64, ct) != 0
-		|| refresh_cdb(k, 3, IK_DIR_NONE, NULL, 0) != 0
-		|| ik_bulk_write(k, ct, 256) != 0)
-		return (-1);
-	memcpy(mat, r, 32);
+	memset(ct, 0, sizeof(ct));
+	rc = -1;
+	if (RAND_bytes(r, 64) == 1 && ik_rsa_encrypt(pub, r, 64, ct) == 0
+		&& refresh_cdb(k, 3, IK_DIR_NONE, NULL, 0) == 0
+		&& ik_bulk_write(k, ct, 256) == 0)
+	{
+		memcpy(mat, r, 32);
+		rc = 0;
+	}
 	OPENSSL_cleanse(r, sizeof(r));
-	return (0);
+	OPENSSL_cleanse(ct, sizeof(ct));
+	return (rc);
 }
 
 int	ik_key_refresh(t_ik *k)
@@ -298,7 +403,12 @@ int	ik_key_refresh(t_ik *k)
 		fprintf(stderr, "Error: key refresh rejected\n");
 		return (-1);
 	}
-	ik_install_key(k, mat);
+	if (ik_install_key(k, mat) != 0)
+	{
+		fprintf(stderr, "Error: could not install session key\n");
+		OPENSSL_cleanse(mat, sizeof(mat));
+		return (-1);
+	}
 	OPENSSL_cleanse(mat, sizeof(mat));
 	return (0);
 }
@@ -308,9 +418,17 @@ int	ik_password_ct(const t_ik_pub *pub, const char *pw,
 		const uint8_t nonce[8], uint8_t ct[256])
 {
 	uint8_t	plain[40];
+	size_t	plen;
 	int		r;
 
-	SHA256((const uint8_t *)pw, strlen(pw) & 0xFF, plain);
+	plen = strlen(pw);
+	/* The protocol folds the password length into one byte; refuse
+	** rather than silently authenticating only a prefix. */
+	if (plen > 255 || (!nonce && 0))
+		return (-1);
+	if (EVP_Digest((const void *)pw, plen, plain, NULL, EVP_sha256(), NULL)
+		!= 1)
+		return (-1);
 	memcpy(plain + 32, nonce, 8);
 	r = ik_rsa_encrypt(pub, plain, sizeof(plain), ct);
 	OPENSSL_cleanse(plain, sizeof(plain));

@@ -5,16 +5,22 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <openssl/crypto.h>
 #include <scsi/sg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "ik1001.h"
 
 int	g_ik_verbose = 0;
+
+/* Upper bound on one SG_IO data transfer. The protocol's largest payload
+** is the 512-byte config blob; anything larger is a bug in the caller. */
+#define IK_XFER_MAX	1024
 
 static void	hexdump(const char *tag, const uint8_t *p, size_t n)
 {
@@ -35,13 +41,15 @@ static int	sg_xfer(void *ctx, int dir, const uint8_t cdb[16], uint8_t *buf,
 	int			fd;
 
 	fd = *(int *)ctx;
+	if (len > IK_XFER_MAX)
+		return (-1);
 	memset(&h, 0, sizeof(h));
 	h.interface_id = 'S';
-	h.dxfer_direction = SG_DXFER_NONE;
+	h.dxfer_direction = SCSI_DIR_NONE;
 	if (len && dir == IK_DIR_TO)
-		h.dxfer_direction = SG_DXFER_TO_DEV;
+		h.dxfer_direction = SCSI_DIR_TO;
 	else if (len && dir == IK_DIR_FROM)
-		h.dxfer_direction = SG_DXFER_FROM_DEV;
+		h.dxfer_direction = SCSI_DIR_FROM;
 	h.cmd_len = 16;
 	h.mx_sb_len = 16;
 	h.dxfer_len = (unsigned int)len;
@@ -54,9 +62,19 @@ static int	sg_xfer(void *ctx, int dir, const uint8_t cdb[16], uint8_t *buf,
 		perror("SG_IO");
 		return (-1);
 	}
-	*sense_len = h.sb_len_wr;
-	*got = (h.resid > 0 && (size_t)h.resid <= len) ? len - (size_t)h.resid
-		: len;
+	*sense_len = h.sb_len_wr > 16 ? 16 : h.sb_len_wr;
+	/* A reply can come back short (resid) and a buggy or malicious
+	** device can also report a resid larger than the buffer: clamp both
+	** ends, never copy more than was asked for. */
+	if (dir == IK_DIR_FROM && len)
+	{
+		if (h.resid > 0)
+			*got = (size_t)h.resid >= len ? 0 : len - (size_t)h.resid;
+		else
+			*got = len;
+	}
+	else
+		*got = len;
 	if (h.sb_len_wr > 0 || h.status != 0 || h.host_status != 0)
 		return (1);
 	return (0);
@@ -75,18 +93,41 @@ void	ik_dispose(t_ik *k)
 		close(k->fd);
 	k->fd = -1;
 	ctr_free(&k->ctr);
+	OPENSSL_cleanse(k->sess, sizeof(k->sess));
+	k->enc_on = 0;
 }
 
 int	ik_open_device(t_ik *k, const char *path)
 {
-	snprintf(k->path, sizeof(k->path), "%s", path);
+	struct stat	st;
+	int			fd;
+
+	if (snprintf(k->path, sizeof(k->path), "%s", path) >= (int)sizeof(k->path))
+	{
+		fprintf(stderr, "Error: device path too long\n");
+		return (-1);
+	}
 	/* vendor: open(path, O_RDWR|O_NONBLOCK) @ 0x8059ee1 */
-	k->fd = open(path, O_RDWR | O_NONBLOCK);
-	if (k->fd < 0)
+	fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
 	{
 		perror(path);
 		return (-1);
 	}
+	if (fstat(fd, &st) != 0)
+	{
+		perror(path);
+		close(fd);
+		return (-1);
+	}
+	if (!S_ISBLK(st.st_mode) && !S_ISCHR(st.st_mode))
+	{
+		fprintf(stderr, "Error: %s is not a block or SCSI generic device\n",
+			path);
+		close(fd);
+		return (-1);
+	}
+	k->fd = fd;
 	k->xfer = sg_xfer;
 	k->xfer_ctx = &k->fd;
 	return (0);
@@ -126,7 +167,7 @@ int	ik_find_device(char *out, size_t sz)
 		return (-1);
 	while ((e = readdir(d)))
 	{
-		if (strncmp(e->d_name, "sd", 2) != 0)
+		if (strncmp(e->d_name, "sd", 2) != 0 || strlen(e->d_name) > 20)
 			continue ;
 		snprintf(p, sizeof(p), "/sys/block/%s/device/vendor", e->d_name);
 		if (sysfs_word(p, v, sizeof(v)) != 0 || strncmp(v, "IronKey", 7) != 0)
@@ -208,7 +249,10 @@ static int	finish(t_ik *k, int r, const uint8_t *sense, size_t sl)
 	k->sense_key = 0;
 	k->asc = 0;
 	k->ascq = 0;
-	if (sl >= 14)
+	/* Fixed-format sense data: response code 0x70, SENSE KEY at byte 2,
+	** ASC at 12 and ASCQ at 13. Descriptor-format sense (0x73) has a
+	** different layout and is not decoded here. */
+	if (sl >= 14 && sense[0] == 0x70)
 	{
 		k->sense_key = sense[2] & 0x0F;
 		k->asc = sense[12];
@@ -232,12 +276,18 @@ int	ik_cmd(t_ik *k, const uint8_t *cdb_in, size_t cdb_len, int dir,
 	int		enc_data;
 	int		r;
 
-	if (cdb_len > IK_CDB_MAX || (len && !data))
+	if (!cdb_in || cdb_len == 0 || cdb_len > IK_CDB_MAX)
+		return (-1);
+	if (len > IK_XFER_MAX || (len && !data))
+		return (-1);
+	if (dir == IK_DIR_NONE && len != 0)
+		return (-1);
+	if (dir != IK_DIR_NONE && dir != IK_DIR_TO && dir != IK_DIR_FROM)
 		return (-1);
 	memset(cdb, 0, sizeof(cdb));
 	memcpy(cdb, cdb_in, cdb_len);
 	if (g_ik_verbose)
-		hexdump("cdb", cdb, 10);
+		hexdump("cdb", cdb, cdb_len < 10 ? cdb_len : 10);
 	classify(k, cdb, &enc_cdb, &enc_data);
 	if (enc_cdb)
 		seal_cdb(k, cdb);
@@ -262,6 +312,9 @@ int	ik_cmd(t_ik *k, const uint8_t *cdb_in, size_t cdb_len, int dir,
 	sl = 0;
 	memset(sense, 0, sizeof(sense));
 	r = k->xfer(k->xfer_ctx, dir, cdb, tmp, len, &n, sense, &sl);
+	/* Defensive clamp on whatever the transport reports. */
+	if (n > len)
+		n = 0;
 	if (r == 0 && dir == IK_DIR_FROM && len)
 	{
 		if (enc_data && n)
@@ -273,6 +326,9 @@ int	ik_cmd(t_ik *k, const uint8_t *cdb_in, size_t cdb_len, int dir,
 	}
 	if (got)
 		*got = (r == 0) ? n : 0;
+	/* tmp holds decrypted protocol data and, for password sends, the
+	** encrypted password; wipe it before handing it back. */
+	OPENSSL_cleanse(tmp, len ? len : 1);
 	free(tmp);
 	return (finish(k, r, sense, sl));
 }

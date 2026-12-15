@@ -3,6 +3,7 @@
 **                  Each function names the vendor routine it ports.
 */
 
+#include <openssl/crypto.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -49,7 +50,11 @@ int	ik_config(t_ik *k, uint16_t *cfg)
 	memset(r, 0, sizeof(r));
 	if (ik_cmd(k, cdb, sizeof(cdb), IK_DIR_FROM, r, sizeof(r), &got) != 0)
 		return (-1);
-	if ((r[327] | r[328] << 8) == 0xFFFF)
+	/* Need the config word at 313 and the sentinel word at 327. A short
+	** reply must not be read past its delivered bytes (the buffer is
+	** pre-filled with 0xFF for FROM transfers, but only got bytes are
+	** meaningful). */
+	if (got < 329 || (r[327] | r[328] << 8) == 0xFFFF)
 		return (-1);
 	*cfg = (uint16_t)(r[313] | r[314] << 8);
 	return (0);
@@ -139,16 +144,28 @@ int	ik_info(t_ik *k, uint16_t *mode)
 /*
 ** fcn.08055a5d: 20 E0 02 n (n<=60), FROM min(64, rem+4); payload = reply+4,
 ** count = transferred-4; stop on 0. Terminator 20 E0 02 00, FROM 4.
+**
+** A device that never sends the terminator must not keep us looping:
+** every iteration asks for at least one more payload byte (or consumes
+** the rest of rem), so the loop is bounded by `want`. A short reply
+** (<4 bytes) is treated as a protocol error, not as the terminator.
+** `want` is capped at 4 KiB (the protocol's largest blob is 512 bytes).
 */
+#define IK_CHUNK_MAX	64
+#define IK_CHUNK_READ_MAX	4096
+
 int	ik_chunked_read(t_ik *k, uint8_t *out, size_t want, size_t *total)
 {
 	uint8_t	cdb[4];
-	uint8_t	r[200];
+	uint8_t	r[IK_CHUNK_MAX + 4];
 	size_t	n;
 	size_t	xfer;
 	size_t	got;
 	size_t	rem;
+	int		rc;
 
+	if (want > IK_CHUNK_READ_MAX || (!out && want))
+		return (-1);
 	*total = 0;
 	rem = want;
 	cdb[0] = IK_OP;
@@ -156,12 +173,14 @@ int	ik_chunked_read(t_ik *k, uint8_t *out, size_t want, size_t *total)
 	cdb[2] = 0x02;
 	while (rem > 0)
 	{
-		n = rem > 60 ? 60 : rem;
-		xfer = rem > 64 ? 64 : rem + 4;
+		n = rem > IK_CHUNK_MAX ? IK_CHUNK_MAX : rem;
+		xfer = rem > IK_CHUNK_MAX ? IK_CHUNK_MAX : rem + 4;
 		cdb[3] = (uint8_t)n;
 		if (ik_cmd(k, cdb, 4, IK_DIR_FROM, r, xfer, &got) != 0)
 			return (-1);
-		if (got < 4 || got - 4 == 0)
+		if (got < 4)
+			return (-1);
+		if (got == 4)
 			break ;
 		got -= 4;
 		if (got > rem)
@@ -171,7 +190,9 @@ int	ik_chunked_read(t_ik *k, uint8_t *out, size_t want, size_t *total)
 		rem -= got;
 	}
 	cdb[3] = 0x00;
-	return (ik_cmd(k, cdb, 4, IK_DIR_FROM, r, 4, &got) == 0 ? 0 : -1);
+	rc = ik_cmd(k, cdb, 4, IK_DIR_FROM, r, 4, &got);
+	OPENSSL_cleanse(r, sizeof(r));
+	return (rc == 0 ? 0 : -1);
 }
 
 /*
@@ -186,12 +207,14 @@ int	ik_bulk_write(t_ik *k, const uint8_t *p, size_t len)
 
 	memset(cdb, 0, sizeof(cdb));
 	cdb[0] = IK_OP;
+	if (!p && len)
+		return (-1);
 	while (len > 8)
 	{
 		cdb[1] = IK_CLS_BULK8;
 		memcpy(cdb + 2, p, 8);
 		if (ik_cmd(k, cdb, 10, IK_DIR_FROM, r, 4, NULL) != 0)
-			return (-1);
+			goto fail;
 		p += 8;
 		len -= 8;
 	}
@@ -203,22 +226,30 @@ int	ik_bulk_write(t_ik *k, const uint8_t *p, size_t len)
 		cdb[2] = (uint8_t)n;
 		memcpy(cdb + 3, p, n);
 		if (ik_cmd(k, cdb, 10, IK_DIR_FROM, r, 4, NULL) != 0)
-			return (-1);
+			goto fail;
 		p += n;
 		len -= n;
 	}
 	memset(cdb + 2, 0, 8);
 	cdb[1] = IK_CLS_BULKN;
-	return (ik_cmd(k, cdb, 10, IK_DIR_FROM, r, 4, NULL) == 0 ? 0 : -1);
+	if (ik_cmd(k, cdb, 10, IK_DIR_FROM, r, 4, NULL) != 0)
+		goto fail;
+	OPENSSL_cleanse(cdb, sizeof(cdb));
+	return (0);
+fail:
+	OPENSSL_cleanse(cdb, sizeof(cdb));
+	return (-1);
 }
 
 static int	query2(t_ik *k, uint8_t op, int *yes)
 {
 	const uint8_t	cdb[] = {IK_OP, IK_CLS_BASE, op, 0x00};
 	uint8_t			r[2];
+	size_t			got;
 
 	memset(r, 0, sizeof(r));
-	if (ik_cmd(k, cdb, sizeof(cdb), IK_DIR_FROM, r, sizeof(r), NULL) != 0)
+	if (ik_cmd(k, cdb, sizeof(cdb), IK_DIR_FROM, r, sizeof(r), &got) != 0
+		|| got < 1)
 		return (-1);
 	*yes = r[0] != 0;
 	return (0);
@@ -241,9 +272,11 @@ int	ik_attempts(t_ik *k, int *left)
 {
 	const uint8_t	cdb[] = {IK_OP, IK_CLS_BASE, 0x30};
 	uint8_t			r[4];
+	size_t			got;
 
 	memset(r, 0, sizeof(r));
-	if (ik_cmd(k, cdb, sizeof(cdb), IK_DIR_FROM, r, sizeof(r), NULL) != 0)
+	if (ik_cmd(k, cdb, sizeof(cdb), IK_DIR_FROM, r, sizeof(r), &got) != 0
+		|| got < 4)
 		return (-1);
 	*left = r[3] << 8 | r[2];
 	return (0);
@@ -282,6 +315,7 @@ int	ik_unlock_send(t_ik *k, const uint8_t *ct, size_t ct_len,
 	uint8_t	cdb[14];
 	size_t	off;
 	size_t	n;
+	int		rc;
 
 	memset(cdb, 0, sizeof(cdb));
 	cdb[0] = IK_OP;
@@ -293,6 +327,8 @@ int	ik_unlock_send(t_ik *k, const uint8_t *ct, size_t ct_len,
 	cdb[6] = 0x10;
 	cdb[7] = (uint8_t)(flags >> 8);
 	cdb[8] = (uint8_t)flags;
+	if (!ct || ct_len != 256)
+		return (-1);
 	if (!ik_unlock_is_chunked(k->fw))
 	{
 		cdb[9] = 0xFE;
@@ -303,14 +339,19 @@ int	ik_unlock_send(t_ik *k, const uint8_t *ct, size_t ct_len,
 			cdb[7] = 0xFF;
 			cdb[8] = 0xFB;
 		}
-		return (ik_cmd(k, cdb, 14, IK_DIR_TO, (void *)ct, ct_len, NULL));
+		rc = ik_cmd(k, cdb, 14, IK_DIR_TO, (void *)ct, ct_len, NULL);
 	}
-	for (off = 0; off < ct_len; off += n)
+	else
 	{
-		n = ct_len - off > 64 ? 64 : ct_len - off;
-		cdb[9] = (ct_len - off > 64) ? 0xFD : 0xFE;
-		if (ik_cmd(k, cdb, 10, IK_DIR_TO, (void *)(ct + off), n, NULL) != 0)
-			return (-1);
+		rc = 0;
+		for (off = 0; off < ct_len && rc == 0; off += n)
+		{
+			n = ct_len - off > 64 ? 64 : ct_len - off;
+			cdb[9] = (ct_len - off > 64) ? 0xFD : 0xFE;
+			rc = ik_cmd(k, cdb, 10, IK_DIR_TO, (void *)(ct + off), n,
+					NULL);
+		}
 	}
-	return (0);
+	OPENSSL_cleanse(cdb, sizeof(cdb));
+	return (rc);
 }

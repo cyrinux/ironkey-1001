@@ -24,7 +24,7 @@ typedef struct s_ctr_ctx
 	EVP_CIPHER_CTX	*cipher;
 	uint8_t			ctr[16];
 	uint8_t			ks[16];
-	uint8_t			ks_pos;
+	unsigned int	ks_pos;
 	int				ready;
 }	t_ctr_ctx;
 
@@ -37,9 +37,6 @@ void		ctr_step(t_ctr_ctx *c, uint8_t *out,
 void		ctr_free(t_ctr_ctx *c);
 
 int			scsi_inquiry(int fd, uint8_t out[96]);
-int			scsi_raw(int fd, int dir, uint8_t cdb[SCSI_CDB_LEN],
-					 void *data, size_t data_len,
-					 uint8_t sb[SCSI_SB_LEN], size_t *sb_out);
 
 uint16_t	crc_ccitt16(const uint8_t *data, size_t len);
 

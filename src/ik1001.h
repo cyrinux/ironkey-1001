@@ -112,7 +112,7 @@ int		ik_rsa_encrypt(const t_ik_pub *pub, const uint8_t *in, size_t len,
 int		ik_key_refresh(t_ik *k);
 int		ik_password_ct(const t_ik_pub *pub, const char *pw,
 			const uint8_t nonce[8], uint8_t ct[256]);
-void	ik_install_key(t_ik *k, const uint8_t *material);
+int		ik_install_key(t_ik *k, const uint8_t *material);
 void	ik_set_ca_override(const char *pem);
 
 /* ik1001_flow.c */

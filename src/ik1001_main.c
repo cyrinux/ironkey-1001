@@ -59,6 +59,8 @@ static int	parse(int ac, char **av, t_opts *o)
 			o->selftest = 1;
 		else if (!strcmp(av[i], "--device") && i + 1 < ac)
 			o->device = av[++i];
+		else if (!strncmp(av[i], "--device=", 9) && av[i][9])
+			o->device = av[i] + 9;
 		else if (!strcmp(av[i], "-v") || !strcmp(av[i], "--verbose"))
 			g_ik_verbose = 1;
 		else
@@ -67,20 +69,64 @@ static int	parse(int ac, char **av, t_opts *o)
 	return (0);
 }
 
-static int	get_password(const t_opts *o, char *buf, size_t sz)
+/*
+** Read one password line as a C string (<= 255 bytes, trailing newline
+** stripped). The protocol hashes only (length & 0xFF) bytes, so a longer
+** or truncated line is rejected instead of silently authenticating a
+** prefix. The buffer is wiped on failure; the caller wipes it after use.
+*/
+static int	read_password(const t_opts *o, char *buf, size_t sz)
 {
 	size_t	n;
+	size_t	cap;
+	int		c;
+	int		overlong;
 
+	if (sz < 257)
+		return (-1);
+	memset(buf, 0, sz);
 	if (!o->pw_stdin)
+	{
 		prompt_password(buf, sz);
-	else if (!fgets(buf, (int)sz, stdin))
-		buf[0] = 0;
-	n = strlen(buf);
-	if (n && buf[n - 1] == '\n')
-		buf[--n] = 0;
-	if (n == 0 || n > 255)
+		n = strlen(buf);
+		if (n == 0 || n > 255)
+		{
+			fprintf(stderr, "Error: empty or over-long password\n");
+			OPENSSL_cleanse(buf, sz);
+			return (-1);
+		}
+		return (0);
+	}
+	/* sz is 300: read a line of up to 298 bytes + newline + NUL so a
+	** line of exactly 255 bytes plus newline is not mistaken for an
+	** overlong one. */
+	cap = sz - 2;
+	if (!fgets(buf, (int)cap, stdin))
 	{
 		fprintf(stderr, "Error: empty or over-long password\n");
+		OPENSSL_cleanse(buf, sz);
+		return (-1);
+	}
+	n = strlen(buf);
+	overlong = 0;
+	if (n > 0 && buf[n - 1] == '\n')
+		buf[--n] = 0;
+	else
+	{
+		/* No newline inside the buffer. If fgets stopped at the cap,
+		** the line is longer than any valid password: drain it so it does
+		** not become a shell command, and reject. If EOF was reached the
+		** line simply lacked a trailing newline, which is fine. */
+		if (!feof(stdin))
+		{
+			while ((c = getchar()) != EOF && c != '\n')
+				overlong = 1;
+		}
+	}
+	if (overlong || n == 0 || n > 255)
+	{
+		fprintf(stderr, "Error: empty or over-long password\n");
+		OPENSSL_cleanse(buf, sz);
 		return (-1);
 	}
 	return (0);
@@ -88,11 +134,20 @@ static int	get_password(const t_opts *o, char *buf, size_t sz)
 
 static int	open_target(t_ik *k, const t_opts *o)
 {
-	char	path[64];
+	char	path[256];
 	char	rev[5];
 
 	if (o->device)
-		snprintf(path, sizeof(path), "%s", o->device);
+	{
+		/* Do not silently truncate: the kernel would open a different
+		** device than the one the user named. */
+		if (snprintf(path, sizeof(path), "%s", o->device)
+				>= (int)sizeof(path))
+		{
+			fprintf(stderr, "Error: device path too long\n");
+			return (-1);
+		}
+	}
 	else if (ik_find_device(path, sizeof(path)) != 0)
 	{
 		fprintf(stderr, "Error: no IronKey \"Secure Drive\" disk found "
@@ -121,10 +176,14 @@ int	main(int ac, char **av)
 		fprintf(stderr, "Warning: not root; SG_IO will likely be denied.\n");
 	ik_init(&k);
 	if (open_target(&k, &o) != 0)
-		return (ik_dispose(&k), 2);
+	{
+		ik_dispose(&k);
+		OPENSSL_cleanse(&k, sizeof(k));
+		return (2);
+	}
 	if (!o.unlock)
 		r = ik_run_status(&k);
-	else if (get_password(&o, pw, sizeof(pw)) != 0)
+	else if (read_password(&o, pw, sizeof(pw)) != 0)
 		r = 2;
 	else
 	{
@@ -132,5 +191,6 @@ int	main(int ac, char **av)
 		OPENSSL_cleanse(pw, sizeof(pw));
 	}
 	ik_dispose(&k);
+	OPENSSL_cleanse(&k, sizeof(k));
 	return (r);
 }

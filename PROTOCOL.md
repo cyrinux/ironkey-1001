@@ -42,7 +42,7 @@ These steps match vendor `main` `0x804ef72..0x804f4f8`. Only step 13 involves th
 | 3 | `20 E3 20 00 02 00` | FROM 2 | no | session open, `sess = r[0..1]`. Retried every 250 ms for 5 s, then once with byte 4 = `03`. Sets AES-**128** key `00 01 … 0F`, IV = 0 | `fcn.08059a71` (bits = 0x80 when +0x79c==0, `0x8059b75`), `fcn.08059c84` **H** |
 | 4 | `20 E3 20 03 s0 s1 00` | none | no | commit → encryption on, CTR position reset (retry byte 1 after a 5 s timeout) | `fcn.08058fc0` **H** |
 | 5 | `20 E0 0A` | FROM 31 | yes | needs >13 bytes and `r[2]==0`; `mode = r[4]<<8 \| r[5]`; **skip step 6 if mode == 1** | `fcn.08053db8`, `fcn.08059939` **H** |
-| 6a | `20 E0 2A` + chunked read of 512 bytes | FROM 4, … | yes | device-key blob: RSA_public_decrypt(PKCS#1) with CA#1, else CA#2 (both 4096-bit, embedded). If word0 ≠ 0: TLV at +14 with length = LE word at +4. Otherwise fall back to 7a | `fcn.08056216`, `fcn.0805617b`, `fcn.08056308` **H** |
+| 6a | `20 E0 2A` + chunked read of 512 bytes | FROM 4, … | yes | device-key blob: RSA_public_decrypt(PKCS#1 type-1 check) with CA#1, else CA#2 (both 4096-bit, embedded). If word0 ≠ 0: TLV at +14 with length = LE word at +4. Otherwise fall back to 7a | `fcn.08056216`, `fcn.0805617b`, `fcn.08056308` **H** |
 | 6b | fw ≤ 0x113 ("v1"): `20 E0 2E 00 00 00 s0` TO 32 (r1); `20 E0 2E 00 01 00 s0` FROM 32 (r2); `20 E0 2E 00 02 00 s0` none + bulk write of RSA(r3, 32 bytes) | | yes | material = SHA-256(r1‖r2‖r3) | `fcn.080592f6` `0x8059479..0x8059818` **H** (the digest is EVP_MD NID 672 = sha256) |
 | 6b' | fw > 0x113 ("v2"): `20 E0 2E 00 03 00 s0` none + bulk write of RSA(R, 64 bytes) | | yes | material = R[0..31] | `fcn.080592f6` `0x80595f7` **H** |
 | 6c | — | | | new AES-**128** key = mat[0..15], counter = mat[16..21] ‖ 0×10, position 0 | `fcn.08059939` `0x80599fb..0x8059a4a` **H** |
@@ -84,5 +84,6 @@ These steps match vendor `main` `0x804ef72..0x804f4f8`. Only step 13 involves th
 - **U:** device behaviour when one process's encrypted session is still open and the next process starts with the plaintext config query. The vendor client does exactly this and works on hardware, so the port copies it.
 - **U:** the `IKUserPrefs` box (`fcn.0804fa68`) can make the vendor client default to the read-only flag (policy byte +0x3e). The port uses flags 0 unless `--readonly` is given.
 - **U:** the vendor TLV walker skips long (0xFF-length) entries with an 8-bit length bug. The port uses a correct walker. The results are identical whenever the vendor walker succeeds.
+- The port additionally validates every reply length and rejects a device key that is not RSA-2048 with a small non-zero exponent; the vendor client trusts whatever the drive returns.
 - Not ported: initialization, change password, lock (`fcn.0805a342`), enterprise login policy (config bit 3).
 - **M:** the readonly unlock confirmed on hardware means that whole sequence (steps 1–13 with flags `0xFFFA`) works with the vendor binary on this exact drive. Which fw branch the drive takes is unknown until `--status` prints the firmware word.

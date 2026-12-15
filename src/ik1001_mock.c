@@ -8,7 +8,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <openssl/crypto.h>
 #include <openssl/rand.h>
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/rsa.h>
 #include <openssl/sha.h>
 
@@ -33,26 +36,75 @@ static void	put_tlv(uint8_t *p, size_t *o, uint8_t t, const uint8_t *v,
 
 static size_t	dev_tlv(t_mock *m, uint8_t *out)
 {
-	const BIGNUM	*n;
-	const BIGNUM	*e;
+	BIGNUM			*n;
+	BIGNUM			*e;
 	uint8_t			nb[256];
 	uint8_t			eb[8];
 	size_t			o;
 	int				el;
 
-	RSA_get0_key(m->dev, &n, &e, NULL);
+	n = NULL;
+	e = NULL;
+	EVP_PKEY_get_bn_param(m->dev, OSSL_PKEY_PARAM_RSA_N, &n);
+	EVP_PKEY_get_bn_param(m->dev, OSSL_PKEY_PARAM_RSA_E, &e);
 	BN_bn2binpad(n, nb, 256);
 	el = BN_bn2bin(e, eb);
 	o = 0;
 	put_tlv(out, &o, 2, eb, (size_t)el);
 	put_tlv(out, &o, 1, nb, 256);
+	BN_free(n);
+	BN_free(e);
 	return (o);
 }
 
-int	mock_init(t_mock *m, uint16_t fw, RSA *ca, RSA *dev, const char *pw)
+/*
+** RSA private operation with PKCS#1 v1.5 padding. The mock "signs" the
+** key blob with the CA private key (private encrypt) and decrypts the
+** host's ciphertexts with the device private key.
+*/
+static int	rsa_priv_op(EVP_PKEY *pk, int pad, const uint8_t *in,
+		size_t in_len, uint8_t *out, size_t *out_len)
+{
+	EVP_PKEY_CTX	*ctx;
+	size_t			l;
+	int				r;
+
+	if (!pk)
+		return (-1);
+	l = *out_len;
+	ctx = EVP_PKEY_CTX_new(pk, NULL);
+	if (!ctx)
+		return (-1);
+	r = -1;
+	if (EVP_PKEY_decrypt_init(ctx) == 1
+		&& EVP_PKEY_CTX_set_rsa_padding(ctx, pad) == 1
+		&& EVP_PKEY_decrypt(ctx, out, &l, in, in_len) == 1)
+	{
+		*out_len = l;
+		r = 0;
+	}
+	EVP_PKEY_CTX_free(ctx);
+	return (r);
+}
+
+static int	rsa_priv_dec(EVP_PKEY *pk, const uint8_t *in, size_t in_len,
+		uint8_t *out, size_t *out_len)
+{
+	return (rsa_priv_op(pk, RSA_PKCS1_PADDING, in, in_len, out, out_len));
+}
+
+static int	rsa_priv_raw(EVP_PKEY *pk, const uint8_t *in, size_t in_len,
+		uint8_t *out, size_t *out_len)
+{
+	return (rsa_priv_op(pk, RSA_NO_PADDING, in, in_len, out, out_len));
+}
+
+int	mock_init(t_mock *m, uint16_t fw, EVP_PKEY *ca, EVP_PKEY *dev,
+		const char *pw)
 {
 	uint8_t	plain[512];
 	size_t	tl;
+	size_t	bl;
 
 	memset(m, 0, sizeof(*m));
 	ctr_init(&m->ctr);
@@ -66,9 +118,28 @@ int	mock_init(t_mock *m, uint16_t fw, RSA *ca, RSA *dev, const char *pw)
 	plain[0] = 1;
 	plain[4] = (uint8_t)tl;
 	plain[5] = (uint8_t)(tl >> 8);
-	if (RSA_private_encrypt((int)(14 + tl), plain, m->blob, ca,
-			RSA_PKCS1_PADDING) != 512)
-		return (-1);
+	/* The device signs the blob with the CA private key using the PKCS#1
+	** v1.5 type-1 block: 00 01 FF..FF 00 || M. EVP_PKEY_encrypt on a
+	** private key is a public operation, so the private op is done with
+	** raw padding on a pre-built block. The host verifies it with the raw
+	** public operation and checks the type-1 block before accepting M. */
+	{
+		uint8_t	block[512];
+		size_t	mlen;
+
+		mlen = 14 + tl;
+		memset(block, 0, sizeof(block));
+		block[0] = 0x00;
+		block[1] = 0x01;
+		memset(block + 2, 0xFF, 512 - mlen - 3);
+		block[512 - mlen - 1] = 0x00;
+		memcpy(block + 512 - mlen, plain, mlen);
+		bl = 512;
+		if (rsa_priv_raw(ca, block, 512, m->blob, &bl) != 0 || bl != 512)
+			return (-1);
+		OPENSSL_cleanse(block, sizeof(block));
+	}
+	OPENSSL_cleanse(plain, sizeof(plain));
 	m->key0b_len = dev_tlv(m, m->key0b);
 	return (0);
 }
@@ -88,9 +159,11 @@ static int	finish_bulk(t_mock *m)
 {
 	uint8_t	p[256];
 	uint8_t	h[96];
+	size_t	l;
 	int		n;
 
-	n = RSA_private_decrypt(256, m->bulk, p, m->dev, RSA_PKCS1_PADDING);
+	l = sizeof(p);
+	n = rsa_priv_dec(m->dev, m->bulk, 256, p, &l) == 0 ? (int)l : -1;
 	m->bulk_len = 0;
 	if (m->refresh_mode == 2 && n == 32)
 	{
@@ -104,6 +177,7 @@ static int	finish_bulk(t_mock *m)
 	else
 		return (-1);
 	m->pending_ok = 1;
+	OPENSSL_cleanse(p, sizeof(p));
 	return (0);
 }
 
@@ -111,18 +185,22 @@ static int	unlock_done(t_mock *m)
 {
 	uint8_t	p[256];
 	uint8_t	want[32];
+	size_t	l;
 	int		n;
 
-	n = RSA_private_decrypt(256, m->ulk, p, m->dev, RSA_PKCS1_PADDING);
+	l = sizeof(p);
+	n = rsa_priv_dec(m->dev, m->ulk, 256, p, &l) == 0 ? (int)l : -1;
 	m->ulk_len = 0;
 	SHA256((uint8_t *)m->pw, strlen(m->pw), want);
 	if (n == 40 && memcmp(p, want, 32) == 0 && memcmp(p + 32, m->nonce, 8)
 		== 0)
 	{
 		m->unlocked = 1;
+		OPENSSL_cleanse(p, sizeof(p));
 		return (0);
 	}
 	m->attempts--;
+	OPENSSL_cleanse(p, sizeof(p));
 	return (-1);
 }
 
@@ -195,6 +273,7 @@ int	mock_xfer(void *ctx, int dir, const uint8_t cdb[16], uint8_t *buf,
 	if (serve(m, c, dir, buf, len, &n) != 0)
 	{
 		*sl = 14;
+		sense[0] = 0x70;	/* fixed-format sense data */
 		sense[2] = 0x09;
 		sense[12] = 0x98;
 		sense[13] = 0x42;

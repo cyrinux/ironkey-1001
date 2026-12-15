@@ -53,8 +53,11 @@ sudo ironkey1001 --unlock --readonly      # unlock read-only (recommended for re
 sudo ironkey1001 --unlock                 # unlock read-write
 ```
 
-`--device /dev/sdX` picks a drive when several are connected.
-`--password-stdin` reads the password from stdin.
+`--device /dev/sdX` (or `--device=/dev/sdX`) picks a drive when several are
+connected. `--password-stdin` reads the password from stdin; the protocol
+uses a one-byte length, so passwords are limited to 255 bytes and empty or
+longer input is rejected rather than silently truncated. The password is
+never accepted as a command-line argument (it would be visible in `ps`).
 `ironkey1001 --selftest` runs the protocol against a simulated drive, with no
 hardware.
 
@@ -66,7 +69,7 @@ If the volume still shows 0 B after unlocking:
 **Prebuilt static binaries** (amd64, arm64) are attached to each
 [release](https://github.com/cyrinux/ironkey-1001/releases).
 
-**From source** (needs OpenSSL headers):
+**From source** (needs OpenSSL 3.x headers; no deprecated RSA/SHA APIs used):
 
 ```sh
 make && make check && sudo make install
@@ -94,8 +97,9 @@ of the vendor's 2010 Linux unlocker (radare2, then cross-checked with Ghidra).
 In short, the tool:
 1. opens a session and sets up an AES-CTR secure channel;
 2. refreshes the session key with RSA;
-3. sends SHA-256(UTF-8 password) ‖ nonce, encrypted with RSA-2048 to the
-   drive's unlock key.
+3. sends SHA-256(password) ‖ nonce, encrypted with RSA-2048 to the
+   drive's unlock key (the device-key blob is verified against the embedded
+   IronKey CA keys before any key material is sent).
 
 ## Credits and licence
 

@@ -1,8 +1,13 @@
 /*
 ** scsi.c - SG_IO transport, CRC-CCITT-16, AES-CTR keystream primitives
 **          used by the IronKey S200 protocol.
+**
+** Only the INQUIRY wrapper lives here now; every command that carries
+** protocol data goes through ik_cmd() in ik1001_xport.c, which handles the
+** CRC seal, opcode rewrite and the secure channel.
 */
 
+#include <openssl/crypto.h>
 #include <scsi/sg.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -23,6 +28,9 @@ void	ctr_free(t_ctr_ctx *c)
 		EVP_CIPHER_CTX_free(c->cipher);
 		c->cipher = NULL;
 	}
+	OPENSSL_cleanse(c->ctr, sizeof(c->ctr));
+	OPENSSL_cleanse(c->ks, sizeof(c->ks));
+	c->ks_pos = 0;
 	c->ready = 0;
 }
 
@@ -48,9 +56,9 @@ int	ctr_set_key(t_ctr_ctx *c, const uint8_t *key, int key_bytes)
 	c->cipher = EVP_CIPHER_CTX_new();
 	if (!c->cipher)
 		return (-1);
-	if (!EVP_EncryptInit_ex(c->cipher, alg, NULL, key, NULL))
+	if (!EVP_EncryptInit_ex(c->cipher, alg, NULL, key, NULL)
+		|| !EVP_CIPHER_CTX_set_padding(c->cipher, 0))
 		return (-1);
-	EVP_CIPHER_CTX_set_padding(c->cipher, 0);
 	memset(c->ctr, 0, sizeof(c->ctr));
 	memset(c->ks, 0, sizeof(c->ks));
 	c->ks_pos = 0;
@@ -79,31 +87,97 @@ static void	ctr_incr(uint8_t ctr[16])
 			return ;
 }
 
-static void	ctr_regen_block(t_ctr_ctx *c)
+static int	ctr_regen_block(t_ctr_ctx *c)
 {
 	int	outl;
 
 	outl = 0;
-	EVP_EncryptUpdate(c->cipher, c->ks, &outl, c->ctr, 16);
+	if (!c->ready || !c->cipher
+		|| EVP_EncryptUpdate(c->cipher, c->ks, &outl, c->ctr, 16) != 1
+		|| outl != 16)
+		return (-1);
 	ctr_incr(c->ctr);
+	return (0);
 }
 
+/*
+** XOR n bytes with the keystream. Blocks are generated one ECB encryption
+** at a time (the vendor's AES_ctr128_encrypt model) but all complete
+** blocks of the request are produced in one EVP_EncryptUpdate call, which
+** is dramatically faster than one call per 16-byte block on x86/arm64.
+** out may alias in.
+*/
 void	ctr_step(t_ctr_ctx *c, uint8_t *out, const uint8_t *in, size_t n)
 {
-	size_t	i;
+	uint8_t		ctrs[16 * 64];
+	uint8_t		blk[16 * 64];
+	size_t		i;
+	size_t		chunk;
+	size_t		whole;
+	size_t		start;
+	int			outl;
 
-	for (i = 0; i < n; i++)
+	while (n)
 	{
-		if (c->ks_pos == 0)
-			ctr_regen_block(c);
-		out[i] = in[i] ^ c->ks[c->ks_pos];
-		c->ks_pos = (uint8_t)((c->ks_pos + 1) & 0x0F);
+		chunk = n < sizeof(blk) ? n : sizeof(blk);
+		whole = 0;
+		/* Only start a batch on a block boundary with a live cipher;
+		** otherwise consume the buffered keystream bytes one by one. */
+		if (c->ks_pos == 0 && c->ready && c->cipher)
+		{
+			whole = (chunk / 16) * 16;
+			/* Build the counter blocks ctr, ctr+1, ... then encrypt them
+			** all in one call. */
+			memcpy(ctrs, c->ctr, 16);
+			for (start = 16; start < whole; start += 16)
+			{
+				ctr_incr(c->ctr);
+				memcpy(ctrs + start, c->ctr, 16);
+			}
+			outl = 0;
+			if (whole && EVP_EncryptUpdate(c->cipher, blk, &outl,
+					ctrs, (int)whole) == 1 && outl == (int)whole)
+			{
+				for (i = 0; i < whole; i++)
+					out[i] = in[i] ^ blk[i];
+				/* c->ctr now holds the last block used; advance it once
+				** so the next block starts at the following counter. */
+				ctr_incr(c->ctr);
+			}
+			else
+				whole = 0;
+		}
+		for (i = whole; i < chunk; i++)
+		{
+			if (c->ks_pos == 0)
+			{
+				if (ctr_regen_block(c) != 0)
+					c->ks[c->ks_pos] = 0;
+				c->ks_pos = 1;
+				out[i] = in[i] ^ c->ks[0];
+			}
+			else
+			{
+				out[i] = in[i] ^ c->ks[c->ks_pos];
+				c->ks_pos = (c->ks_pos + 1) & 0x0F;
+			}
+		}
+		out += chunk;
+		in += chunk;
+		n -= chunk;
 	}
+	OPENSSL_cleanse(blk, sizeof(blk));
+	OPENSSL_cleanse(ctrs, sizeof(ctrs));
 }
 
-/* ── CRC-CCITT-16 (reversed poly 0x8408) ───────────────────────── */
+/* ── CRC-CCITT-16 (reversed poly 0x8408, init 0) ───────────────── */
 
-static uint16_t	crc_step_byte(uint16_t crc, uint8_t b)
+/* Table-driven CRC-CCITT-16: same 0x8408 reflected polynomial as the
+** vendor's bitwise routine (fcn.0805b33f), but ~8x faster per byte. */
+static uint16_t	g_crc_table[256];
+static int		g_crc_table_ready;
+
+static uint16_t	crc_step_byte_bitwise(uint16_t crc, uint8_t b)
 {
 	int	k;
 
@@ -118,58 +192,29 @@ static uint16_t	crc_step_byte(uint16_t crc, uint8_t b)
 	return (crc);
 }
 
+static void	crc_table_init(void)
+{
+	int	i;
+
+	for (i = 0; i < 256; i++)
+		g_crc_table[i] = crc_step_byte_bitwise(0, (uint8_t)i);
+	g_crc_table_ready = 1;
+}
+
 uint16_t	crc_ccitt16(const uint8_t *data, size_t len)
 {
 	uint16_t	crc;
 	size_t		i;
 
+	if (!g_crc_table_ready)
+		crc_table_init();
 	crc = 0;
 	for (i = 0; i < len; i++)
-		crc = crc_step_byte(crc, data[i]);
+		crc = (crc >> 8) ^ g_crc_table[(crc ^ data[i]) & 0xFF];
 	return (crc);
 }
 
-/* ── SG_IO wrappers ────────────────────────────────────────────── */
-
-int	scsi_raw(int fd, int dir, uint8_t cdb[SCSI_CDB_LEN],
-			 void *data, size_t data_len,
-			 uint8_t sb[SCSI_SB_LEN], size_t *sb_out)
-{
-	sg_io_hdr_t	hdr;
-
-	memset(&hdr, 0, sizeof(hdr));
-	hdr.interface_id = 'S';
-	hdr.dxfer_direction = dir;
-	hdr.cmd_len = SCSI_CDB_LEN;
-	hdr.mx_sb_len = SCSI_SB_LEN;
-	hdr.dxfer_len = (unsigned int)data_len;
-	hdr.dxferp = data;
-	hdr.cmdp = cdb;
-	hdr.sbp = sb;
-	hdr.timeout = SCSI_TIMEOUT_MS;
-	if (ioctl(fd, SG_IO, &hdr) < 0)
-		return (-1);
-	if (sb_out)
-		*sb_out = hdr.sb_len_wr;
-	if (hdr.status != 0)
-		return (1);
-	return (0);
-}
-
-static void	inquiry_fill_hdr(sg_io_hdr_t *hdr, uint8_t *cdb, uint8_t *sb,
-							 uint8_t *out)
-{
-	memset(hdr, 0, sizeof(*hdr));
-	hdr->interface_id = 'S';
-	hdr->dxfer_direction = SCSI_DIR_FROM;
-	hdr->cmd_len = 6;
-	hdr->mx_sb_len = SCSI_SB_LEN;
-	hdr->dxfer_len = 96;
-	hdr->dxferp = out;
-	hdr->cmdp = cdb;
-	hdr->sbp = sb;
-	hdr->timeout = 5000;
-}
+/* ── SG_IO INQUIRY ─────────────────────────────────────────────── */
 
 int	scsi_inquiry(int fd, uint8_t out[96])
 {
@@ -180,10 +225,19 @@ int	scsi_inquiry(int fd, uint8_t out[96])
 	memset(cdb, 0, sizeof(cdb));
 	cdb[0] = 0x12;
 	cdb[4] = 0x60;
-	inquiry_fill_hdr(&hdr, cdb, sb, out);
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.interface_id = 'S';
+	hdr.dxfer_direction = SCSI_DIR_FROM;
+	hdr.cmd_len = 6;
+	hdr.mx_sb_len = SCSI_SB_LEN;
+	hdr.dxfer_len = 96;
+	hdr.dxferp = out;
+	hdr.cmdp = cdb;
+	hdr.sbp = sb;
+	hdr.timeout = 5000;
 	if (ioctl(fd, SG_IO, &hdr) < 0)
 		return (-1);
-	if (hdr.status != 0)
+	if (hdr.status != 0 || hdr.host_status != 0 || hdr.sb_len_wr > 0)
 		return (1);
 	return (0);
 }

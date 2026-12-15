@@ -5,7 +5,7 @@
 #ifndef IK1001_MOCK_H
 # define IK1001_MOCK_H
 
-# include <openssl/rsa.h>
+# include <openssl/evp.h>
 
 # include "ik1001.h"
 
@@ -14,8 +14,8 @@ typedef struct s_mock
 	t_ctr_ctx		ctr;
 	int				enc;
 	uint16_t		fw;
-	RSA				*ca;
-	RSA				*dev;
+	EVP_PKEY		*ca;
+	EVP_PKEY		*dev;
 	char			pw[128];
 	uint8_t			blob[512];
 	uint8_t			key0b[300];
@@ -41,7 +41,8 @@ typedef struct s_mock
 	int				exempt_seen;
 }	t_mock;
 
-int	mock_init(t_mock *m, uint16_t fw, RSA *ca, RSA *dev, const char *pw);
+int	mock_init(t_mock *m, uint16_t fw, EVP_PKEY *ca, EVP_PKEY *dev,
+		const char *pw);
 int	mock_xfer(void *ctx, int dir, const uint8_t cdb[16], uint8_t *buf,
 		size_t len, size_t *got, uint8_t *sense, size_t *sl);
 int	mock_serve_base(t_mock *m, const uint8_t *c, int dir, uint8_t *d,
