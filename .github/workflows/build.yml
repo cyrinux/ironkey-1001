@@ -47,6 +47,20 @@ jobs:
           name: ironkey1001-linux-${{ matrix.arch }}
           path: dist/*
 
+  rust:
+    name: rust port (cargo build + selftest)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install OpenSSL dev headers
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - name: Build and self-test (simulated drive, no hardware)
+        working-directory: rust
+        run: |
+          cargo build --release --locked
+          ./target/release/ironkey1001 --selftest
+
   nix:
     name: nix flake check (${{ matrix.runner }})
     strategy:

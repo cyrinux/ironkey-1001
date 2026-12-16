@@ -1,0 +1,21 @@
+[package]
+name = "ironkey1001"
+version = "0.1.0"
+edition = "2021"
+description = "Native unlocker for original IronKey Basic/Personal (USB 1953:1001) drives"
+license = "GPL-2.0-only"
+publish = false
+
+[[bin]]
+name = "ironkey1001"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+openssl-sys = "0.9.111"
+pkg-config = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

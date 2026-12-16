@@ -64,6 +64,21 @@ hardware.
 If the volume still shows 0 B after unlocking:
 `echo 1 | sudo tee /sys/block/sdX/device/rescan`.
 
+## Rust port
+
+A Rust port of the tool (same protocol, same CLI and self-test) lives in
+[`rust/`](rust/). It links against OpenSSL 3 like the C version and is built
+with Cargo:
+
+```sh
+cd rust
+cargo build --release && ./target/release/ironkey1001 --selftest
+```
+
+`--status`, `--unlock [--readonly] [--password-stdin]`, `--device` and
+`--selftest` work the same way as the C binary. The Rust version is also a
+Nix package (`ironkey-1001-rust` in the flake).
+
 ## Install
 
 **Prebuilt static binaries** (amd64, arm64) are attached to each

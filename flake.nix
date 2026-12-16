@@ -12,15 +12,18 @@
     {
       overlays.default = final: _prev: {
         ironkey-1001 = final.callPackage ./package.nix { };
+        ironkey-1001-rust = final.callPackage ./rust.nix { };
       };
 
       packages = forAllSystems (pkgs: rec {
         ironkey-1001 = pkgs.callPackage ./package.nix { };
+        ironkey-1001-rust = pkgs.callPackage ./rust.nix { };
         default = ironkey-1001;
       });
 
       checks = forAllSystems (pkgs: {
         build = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        rust = self.packages.${pkgs.stdenv.hostPlatform.system}.ironkey-1001-rust;
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixpkgs-fmt);
